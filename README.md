@@ -147,6 +147,27 @@ See the Jupyter notebooks for detailed examples:
 * **Multicollinearity**: `example2_CollinearityAndEndogeneity.ipynb`
 
 
+## Promotional inventory planning
+
+`nextdoor.inventory` turns daily demand distributions into replenishment
+orders for one product at one location. Stock carries forward between days,
+and orders respect shelf capacity and a daily delivery cap. The module
+includes a daily quantile rule, exact finite-horizon planning, and a sampled
+Q-learning policy for comparison.
+
+```bash
+uv run python benchmarks/inventory_control.py
+```
+
+The benchmark compares expected cost under the fitted demand model and cost
+and fill rate on shared synthetic demand paths. In the default run, exact
+planning and sampled Q both averaged £49.73 per campaign, versus £71.40 for
+the daily quantile rule. These results describe the synthetic campaign.
+
+See the [inventory usage example](usage.md#plan-inventory-across-a-promotion)
+for the API and the [reinforcement learning guide](reinforcement_learning.md)
+for the equations, assumptions, and evaluation design.
+
 ## Development
 
 ```bash
