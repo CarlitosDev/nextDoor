@@ -14,6 +14,7 @@ from numpy.typing import ArrayLike, NDArray
 from nextdoor import NextDoorForecaster
 from nextdoor.inventory import (
     InventoryConfig,
+    campaign_interval,
     demand_from_forecaster,
     learn_inventory_policy,
     myopic_policy,
@@ -36,7 +37,7 @@ def _fit_forecaster(seed: int) -> NextDoorForecaster:
     days = np.arange(280)
     features = _features(days, rng.binomial(1, 0.3, len(days)))
     demand = rng.poisson(_demand_rate(features))
-    model = NextDoorForecaster(k_neighbours=15, random_state=seed)
+    model = NextDoorForecaster(k_neighbours=15, random_state=seed, target_transform="log1p")
     model.train_nn(features, demand.astype(float))
     return model
 
@@ -47,10 +48,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--delivery-limit", type=int, default=5, help="Daily delivery cap")
     parser.add_argument("--samples", type=int, default=512, help="Sampled Q draws per day")
     parser.add_argument("--paths", type=int, default=10_000, help="Unseen evaluation paths")
+    parser.add_argument("--calibration-paths", type=int, default=500, help="Held-out campaigns")
+    parser.add_argument("--alpha", type=float, default=0.1, help="Campaign miscoverage probability")
     parser.add_argument("--fit-seed", type=int, default=42)
     parser.add_argument("--learning-seed", type=int, default=23)
     parser.add_argument("--test-seed", type=int, default=91)
     args = parser.parse_args(argv)
+    if not 0 < args.alpha < 1 or args.calibration_paths < 1:
+        parser.error("Require 0 < alpha < 1 and at least one calibration path")
     if args.paths < 2:
         parser.error("--paths must be at least 2 for the paired interval")
     if args.samples < 1:
@@ -65,6 +70,10 @@ def main(argv: list[str] | None = None) -> None:
     model = _fit_forecaster(args.fit_seed)
     plan = _features(np.arange(7), [0, 0, 1, 1, 0, 0, 0])
     laws = demand_from_forecaster(model, plan)
+    # A child stream keeps calibration independent of the original evaluation draws.
+    cal_rng = np.random.default_rng(np.random.SeedSequence(args.test_seed).spawn(1)[0])
+    calibration = cal_rng.poisson(_demand_rate(plan), size=(args.calibration_paths, len(plan)))
+    lower, upper = campaign_interval(laws, calibration, alpha=args.alpha)
     daily = myopic_policy(config, laws)
     learned = learn_inventory_policy(config, laws, samples=args.samples, seed=args.learning_seed)
     optimal, optimum = solve_inventory(config, laws)
@@ -74,6 +83,16 @@ def main(argv: list[str] | None = None) -> None:
     reference, _ = replay_inventory(config, daily, paths)
 
     print(f"{args.paths:,} synthetic campaigns, cap {args.delivery_limit} units/day")
+    print(
+        f"{1 - args.alpha:.1%} simultaneous demand band ({len(calibration)} calibration campaigns)"
+    )
+    print("Day   Promo    Mean   Lower   Upper")
+    for day, mean in enumerate(model.predict(plan)):
+        promo = "yes" if plan[day, 2] else "no"
+        print(f"{day + 1:3}   {promo:>5} {mean:7.2f} {lower[day]:7.0f} {upper[day]:7.0f}")
+    covered = (paths >= lower) & (paths <= upper)
+    print(f"Whole-campaign coverage: {covered.all(axis=1).mean():.2%}")
+    print(f"Mean daily width: {(upper - lower).mean():.2f} units")
     print(
         f"{'Policy':<16} {'Fitted cost':>11} {'Fitted gap':>10} {'Test cost':>10} "
         f"{'Fill':>8} {'Paired saving (95% CI)':>27}"

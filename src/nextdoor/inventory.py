@@ -7,7 +7,7 @@ from numbers import Integral, Real
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from nextdoor.forecaster import NextDoorForecaster
+from nextdoor.forecaster import NextDoorForecaster, _conformal_quantile
 
 
 def _unit_counts(values: ArrayLike, name: str) -> NDArray[np.int64]:
@@ -112,6 +112,52 @@ def demand_from_forecaster(
         DemandDistribution(explanation.targets, explanation.weights)
         for explanation in (model.explain(row) for row in features)
     )
+
+
+def _daily_bounds(
+    laws: Sequence[DemandDistribution], alpha: float
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    lower = np.array([law.quantile(alpha / 2) for law in laws], dtype=float)
+    upper = np.array([law.quantile(1 - alpha / 2) for law in laws], dtype=float)
+    return lower, upper
+
+
+def campaign_interval(
+    laws: Sequence[DemandDistribution],
+    calibration_paths: ArrayLike,
+    *,
+    alpha: float = 0.1,
+    calibration_laws: Sequence[Sequence[DemandDistribution]] | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Simultaneous split-conformal demand bounds for one future campaign.
+
+    Each row of calibration_paths is a complete held-out campaign in units.
+    Supply its own frozen forecasts in calibration_laws for varying plans.
+    Omit them only when every campaign has the same daily forecast laws.
+    Under exchangeability of whole campaigns, the probability of covering
+    all days together is at least 1 - alpha. Days may be dependent.
+    An unsupported calibration rank gives [0, infinity] on every day.
+    """
+    if not isinstance(alpha, Real) or not 0 < alpha < 1:
+        raise ValueError("alpha must be strictly between zero and one")
+    paths = _unit_counts(calibration_paths, "calibration_paths")
+    if paths.ndim != 2 or paths.size == 0 or paths.shape[1] != len(laws):
+        raise ValueError("Expected a nonempty calibration matrix with one column per day")
+    lower, upper = _daily_bounds(laws, alpha)
+    if calibration_laws is None:
+        cal_lower, cal_upper = lower, upper
+    else:
+        if len(calibration_laws) != len(paths) or any(
+            len(plan) != len(laws) for plan in calibration_laws
+        ):
+            raise ValueError("Calibration forecasts must match the campaign and day counts")
+        bounds = np.array([_daily_bounds(plan, alpha) for plan in calibration_laws])
+        cal_lower, cal_upper = bounds[:, 0], bounds[:, 1]
+
+    excess = np.maximum(cal_lower - paths, paths - cal_upper)
+    scores = np.maximum(excess.max(axis=1), 0)
+    correction = _conformal_quantile(scores, alpha)
+    return np.maximum(0, lower - correction), upper + correction
 
 
 def myopic_policy(config: InventoryConfig, laws: Sequence[DemandDistribution]) -> NDArray[np.int64]:

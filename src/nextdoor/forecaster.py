@@ -129,6 +129,7 @@ class _Calibration:
     x_raw: FloatArray = field(default_factory=lambda: np.empty((0, 0)))
     y: FloatArray = field(default_factory=lambda: np.empty(0))
     t: FloatArray | None = None
+    point_errors: FloatArray = field(default_factory=lambda: np.empty(0))
 
 
 def _weighted_quantile(
@@ -148,11 +149,17 @@ def _weighted_quantile(
 
 def _conformal_quantile(scores: FloatArray, alpha: float) -> float:
     """Finite-sample conformal quantile with the (n+1) correction."""
-    n = len(scores)
-    if n == 0:
-        raise RuntimeError("No calibration data: run cv_neighbours/train_and_validate first.")
-    level = min(1.0, math.ceil((n + 1) * (1.0 - alpha)) / n)
-    return float(np.quantile(scores, level, method="higher"))
+    if not np.isfinite(alpha) or not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must be finite and strictly between 0 and 1")
+    values = np.asarray(scores, dtype=float)
+    if values.ndim != 1 or values.size == 0:
+        raise ValueError("scores must be a nonempty one-dimensional array")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("scores must contain only finite values")
+    rank = math.ceil((values.size + 1) * (1.0 - alpha))
+    if rank > values.size:
+        return float("inf")
+    return float(np.partition(values, rank - 1)[rank - 1])
 
 
 class NextDoorForecaster:
@@ -457,6 +464,7 @@ class NextDoorForecaster:
             t_train: Optional timestamps (any monotone numeric unit) used for
                 recency decay; defaults to row order.
         """
+        self._calibration = _Calibration()
         x = self._fit_feature_space(x_train)
         y = np.asarray(y_train, dtype=float).copy()
         z = self._transform_y(y)
@@ -637,6 +645,7 @@ class NextDoorForecaster:
         self.val_set_error = errors[hi, ki]
 
         self._calibration = _Calibration(
+            point_errors=self.val_set_error.copy(),
             x_raw=np.asarray(x_val, dtype=float).copy(),
             y=y_val.copy(),
             t=None if t_val is None else np.asarray(t_val, dtype=float).copy(),
@@ -646,6 +655,53 @@ class NextDoorForecaster:
     # ------------------------------------------------------------------ #
     # prediction
     # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _validate_xy(
+        x: FloatArray, y: FloatArray, *, minimum_rows: int = 1
+    ) -> tuple[FloatArray, FloatArray]:
+        features = np.asarray(x, dtype=float)
+        targets = np.asarray(y, dtype=float)
+        if features.ndim != 2:
+            raise ValueError("x must be a 2-dimensional feature matrix")
+        if targets.ndim != 1:
+            raise ValueError("y must be a 1-dimensional target array")
+        if len(features) != len(targets):
+            raise ValueError("x and y must have the same number of rows")
+        if len(targets) < minimum_rows:
+            raise ValueError(f"at least {minimum_rows} rows are required")
+        if features.shape[1] == 0:
+            raise ValueError("x must contain at least one feature")
+        if not np.all(np.isfinite(features)) or not np.all(np.isfinite(targets)):
+            raise ValueError("x and y must contain only finite values")
+        return features, targets
+
+    def calibrate(
+        self,
+        x_cal: FloatArray,
+        y_cal: FloatArray,
+        t_cal: FloatArray | None = None,
+    ) -> NextDoorForecaster:
+        """Calibrate intervals on data unused for fitting and model selection."""
+        if not self.is_fitted:
+            raise RuntimeError("Train and tune the model before calibration")
+        x_cal, y_cal = self._validate_xy(x_cal, y_cal)
+        if x_cal.shape[1] != self._scaler.n_features_in_:
+            raise ValueError(f"x_cal must have {self._scaler.n_features_in_} features")
+        if t_cal is not None:
+            times = np.asarray(t_cal, dtype=float)
+            if times.ndim != 1 or len(times) != len(y_cal) or not np.all(np.isfinite(times)):
+                raise ValueError("t_cal must be finite and match y_cal")
+        else:
+            times = None
+        point_errors = self.predict(x_cal) - y_cal
+        self._calibration = _Calibration(
+            x_raw=x_cal.copy(),
+            y=y_cal.copy(),
+            t=None if times is None else times.copy(),
+            point_errors=point_errors,
+        )
+        return self
 
     def predict(self, x_test: FloatArray) -> FloatArray:
         """Point predictions for test data (input is not modified)."""
@@ -691,8 +747,8 @@ class NextDoorForecaster:
     ) -> tuple[FloatArray, FloatArray]:
         """Conformal prediction intervals with finite-sample coverage.
 
-        Requires ``cv_neighbours`` (or ``train_and_validate``) to have been
-        run: the validation set doubles as the conformal calibration set.
+        Call ``calibrate`` on independent data after tuning for split conformal
+        coverage. Otherwise the legacy workflow reuses the tuning rows.
 
         Args:
             x_test: Test features.
@@ -707,7 +763,7 @@ class NextDoorForecaster:
         if self._calibration.y.size == 0:
             raise RuntimeError("No calibration set: run cv_neighbours/train_and_validate first.")
         if method == "absolute":
-            q = _conformal_quantile(np.abs(self.val_set_error), alpha)
+            q = _conformal_quantile(np.abs(self._calibration.point_errors), alpha)
             y_hat = self.predict(x_test)
             return y_hat - q, y_hat + q
         if method != "cqr":

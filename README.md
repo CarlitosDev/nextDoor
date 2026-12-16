@@ -159,6 +159,13 @@ Q-learning policy for comparison.
 uv run python benchmarks/inventory_control.py
 ```
 
+The benchmark also prints a simultaneous 90% conformal demand band for
+the seven-day campaign. It calibrates on 500 independent synthetic campaigns
+and counts a test campaign as covered when every day's demand falls inside
+its bounds. Set `--alpha 0.05` for 95% coverage or change the calibration
+sample size with `--calibration-paths`. See the
+[campaign interval example](usage.md#conformal-demand-bands-for-a-whole-promotion).
+
 The benchmark compares expected cost under the fitted demand model and cost
 and fill rate on shared synthetic demand paths. In the default run, exact
 planning and sampled Q both averaged £49.73 per campaign, versus £71.40 for

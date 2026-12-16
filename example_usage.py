@@ -22,36 +22,46 @@ n_features = 8
 X = np.random.randn(n_samples, n_features)
 # Create a simple linear relationship with some noise
 y = (
-    X[:, 0] * 2.5
+    100
+    + X[:, 0] * 2.5
     + X[:, 1] * 1.8
     + X[:, 2] * -1.2
     + X[:, 3] * 0.5
     + np.random.randn(n_samples) * 0.3
 )
 
-# Split data
-train_size = int(n_samples * 0.8)
-val_size = int(n_samples * 0.1)
-test_size = n_samples - train_size - val_size
+# Split data into independent fit, tune, calibration, and test windows.
+train_size = int(n_samples * 0.6)
+tune_size = int(n_samples * 0.15)
+cal_size = int(n_samples * 0.15)
+test_size = n_samples - train_size - tune_size - cal_size
 X_train = X[:train_size]
 y_train = y[:train_size]
-X_val = X[train_size : train_size + val_size]
-y_val = y[train_size : train_size + val_size]
-X_test = X[train_size + val_size : train_size + val_size + test_size]
-y_test = y[train_size + val_size : train_size + val_size + test_size]
+X_val = X[train_size : train_size + tune_size]
+y_val = y[train_size : train_size + tune_size]
+X_cal = X[train_size + tune_size : train_size + tune_size + cal_size]
+y_cal = y[train_size + tune_size : train_size + tune_size + cal_size]
+X_test = X[train_size + tune_size + cal_size :]
+y_test = y[train_size + tune_size + cal_size :]
 
 print(f"   Training samples: {len(y_train)}")
 print(f"   Validation samples: {len(y_val)}")
+print(f"   Calibration samples: {len(y_cal)}")
 print(f"   Test samples: {len(y_test)}")
 print(f"   Features: {n_features}")
 
 # Example 1: Single Forecaster
 print("\n2. Training single forecaster...")
 forecaster = NextDoorForecaster(
-    training_split=0.3, k_neighbours=10, max_weight_scale=15.0
+    training_split=0.3,
+    k_neighbours=10,
+    max_weight_scale=15.0,
+    target_transform=None,
 )
 
-forecaster.train_and_validate(X_train, y_train, X_val, y_val, lambda_reg=0.1)
+forecaster.train_nn(X_train, y_train, lambda_reg=0.1)
+forecaster.cv_neighbours(X_val, y_val)
+forecaster.calibrate(X_cal, y_cal)
 
 print("   ✓ Model trained successfully")
 print(f"   ✓ Optimal k neighbours: {forecaster.k_neighbours}")
@@ -61,6 +71,10 @@ print(f"   ✓ Top 3 feature weights: {np.sort(forecaster.feat_weight)[-3:]}")
 # Make predictions
 print("\n3. Making predictions...")
 predictions = forecaster.predict(X_test)
+lower, upper = forecaster.predict_interval(X_test, alpha=0.1, method="cqr")
+coverage = np.mean((lower <= y_test) & (y_test <= upper))
+print(f"   90% conformal interval for first forecast: [{lower[0]:.2f}, {upper[0]:.2f}]")
+print(f"   Test coverage: {coverage:.1%}, mean width: {np.mean(upper - lower):.2f}")
 print(f"   ✓ Predictions shape: {predictions.shape}")
 
 # Calculate metrics
@@ -130,9 +144,9 @@ print(f"   ✓ Trained {len(trained_ensemble)} forecasters")
 ensemble_pred = NextDoorForecaster.predict_with_ensemble(trained_ensemble, X_test)
 print(f"   ✓ Predictions from saved ensemble: {ensemble_pred.predictions.shape}")
 
-# Show prediction confidence intervals
-print("\n9. Prediction confidence intervals (first 5 test samples):")
-print(f"   {'Index':<8} {'Actual':>10} {'Predicted':>10} {'Std':>10} {'95% CI':>20}")
+# Show ensemble dispersion
+print("\n9. Ensemble prediction dispersion (first 5 test samples):")
+print(f"   {'Index':<8} {'Actual':>10} {'Predicted':>10} {'Std':>10} {'Mean +/- 1.96 SD':>20}")
 print(f"   {'-'*8} {'-'*10} {'-'*10} {'-'*10} {'-'*20}")
 
 for i in range(min(5, len(y_test))):
